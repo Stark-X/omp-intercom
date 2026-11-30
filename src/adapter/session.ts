@@ -198,7 +198,11 @@ export class IntercomSession {
 
   private async open(previous?: IntercomClient): Promise<IntercomClient> {
     await this.previousShutdown;
-    await previous?.disconnect();
+    if (previous) {
+      // An intentional disconnect does not emit "disconnected". Queue cancellations for the new connection.
+      this.messaging.rejectOutboundAsks(new Error("Client disconnected"));
+      await previous.disconnect();
+    }
     if (!this.isCurrent()) throw new Error("Intercom session ended");
     await spawnBrokerIfNeeded(this.config.brokerCommand, this.config.brokerArgs, this.brokerEnv);
     if (!this.isCurrent()) throw new Error("Intercom session ended");

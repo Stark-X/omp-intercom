@@ -71,6 +71,11 @@ async function dropConnection(client: IntercomClient, signal: AbortSignal) {
   await disconnected;
 }
 
+function simulateLegacyBroker(t: TestContext, client: IntercomClient) {
+  const supportsFeature = client.supportsFeature.bind(client);
+  t.mock.method(client, "supportsFeature", (feature: string) => feature !== PRESENCE_CWD_FEATURE && supportsFeature(feature));
+}
+
 test("an OMP session can reply to a pending ask after reconnecting", { timeout: 15_000 }, async t => {
   const { session, initial, peer } = await connectPeers(t);
   const ask = await peer.send(session.id, { text: "Question", expectsReply: true, noWake: true });
@@ -97,10 +102,7 @@ for (const legacy of [false, true]) {
   test(`workspace moves update listings and directory handover with ${legacy ? "an older" : "a cwd-aware"} broker`,
     { timeout: 15_000 }, async t => {
       const { initial, peer, session, moveWorkspace } = await connectPeers(t);
-      if (legacy) {
-        const supportsFeature = initial.supportsFeature.bind(initial);
-        t.mock.method(initial, "supportsFeature", (feature: string) => feature !== PRESENCE_CWD_FEATURE && supportsFeature(feature));
-      }
+      if (legacy) simulateLegacyBroker(t, initial);
       const before = (await peer.listSessions()).find(entry => entry.id === session.id);
       assert.ok(before);
       const { cwd, previousCwd } = moveWorkspace();
@@ -131,13 +133,30 @@ async function startOutboundAsk(session: IntercomSession, initial: IntercomClien
   const target = (await initial.listSessions()).find(entry => entry.id === peer.sessionId);
   assert.ok(target);
   const received = once(peer, "message", { signal });
-  const outcome = session.messaging.ask(initial, target, "First question").catch((error: unknown) => error);
+  const outcome = session.messaging.ask(initial, target, "First question", signal).catch((error: unknown) => error);
   const [, outbound] = await received;
   assert.equal(outbound.expectsReply, true);
   // Wait for the broker's delivery response before closing the sender socket.
   await initial.listSessions();
   return { outcome, target };
 }
+
+test("a workspace move on an older broker releases a pending outbound ask", { timeout: 15_000 }, async t => {
+  const { initial, peer, session, moveWorkspace } = await connectPeers(t);
+  simulateLegacyBroker(t, initial);
+  const cancellation = new AbortController();
+  const { outcome } = await startOutboundAsk(session, initial, peer, AbortSignal.any([t.signal, cancellation.signal]));
+
+  moveWorkspace();
+  session.refreshPresence();
+  assert.notEqual(await session.connect(), initial);
+  cancellation.abort();
+  const error = await outcome;
+
+  const inbound = await peer.send(session.id, { text: "Question in reverse", expectsReply: true, noWake: true });
+  assert.equal(inbound.delivered, true, inbound.code ?? inbound.reason);
+  assert.match(String(error), /Client disconnected/);
+});
 
 test("a peer can ask after OMP reconnects and abandons its outbound ask", { timeout: 15_000 }, async t => {
   const { session, initial, peer } = await connectPeers(t);
