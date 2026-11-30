@@ -3,7 +3,7 @@ import { english, type Translate } from "../i18n/index.ts";
 import { IntercomClient } from "../vendor/pi-intercom/broker/client.ts";
 import { spawnBrokerIfNeeded } from "../vendor/pi-intercom/broker/spawn.ts";
 import { getIntercomScopeId, setIntercomScopeId, type IntercomConfig } from "../vendor/pi-intercom/config.ts";
-import type { Message, SessionInfo } from "../vendor/pi-intercom/types.ts";
+import { PRESENCE_CWD_FEATURE, type Message, type SessionInfo } from "../vendor/pi-intercom/types.ts";
 import { Messaging, messageBody, sessionLabel } from "./messaging.ts";
 
 export class IntercomSession {
@@ -20,6 +20,7 @@ export class IntercomSession {
   private retryDelay = 1000;
   private lastError?: string;
   private lastPresence?: string;
+  private registeredCwd?: string;
   private alias?: string;
   private stopped = false;
 
@@ -86,12 +87,24 @@ export class IntercomSession {
   }
 
   refreshPresence(): void {
-    if (!this.isCurrent() || !this.client?.isConnected()) return;
+    const client = this.client;
+    if (!this.isCurrent() || !client?.isConnected()) return;
+    // OMP's event context captures cwd when it is created. The session manager stays live.
+    const cwd = this.ctx.sessionManager.getCwd();
+    const supportsCwd = client.supportsFeature(PRESENCE_CWD_FEATURE);
+    if (!supportsCwd && cwd !== this.registeredCwd) {
+      // Older shared brokers only accept cwd at registration.
+      void this.connect().catch(() => {});
+      return;
+    }
     const presence = this.presence();
-    const next = JSON.stringify(presence);
+    const next = JSON.stringify({ ...presence, cwd });
     if (next === this.lastPresence) return;
     try {
-      this.client.updatePresence({ contextPct: null, contextTokens: null, contextWindow: null, ...presence });
+      client.updatePresence({
+        contextPct: null, contextTokens: null, contextWindow: null, ...presence,
+        ...(supportsCwd ? { cwd } : {}),
+      });
       this.lastPresence = next;
     } catch (error) {
       this.lastError = String(error);
@@ -149,11 +162,13 @@ export class IntercomSession {
   private connectCurrentPool(): Promise<IntercomClient> {
     if (!this.isCurrent()) return Promise.reject(new Error("Intercom session is closed"));
     if (this.connection) return this.connection;
-    if (this.client?.isConnected()) return Promise.resolve(this.client);
+    const client = this.client;
+    if (client?.isConnected() && (client.supportsFeature(PRESENCE_CWD_FEATURE)
+      || this.registeredCwd === this.ctx.sessionManager.getCwd())) return Promise.resolve(client);
 
     clearTimeout(this.retryTimer);
     this.retryTimer = undefined;
-    this.connection = this.open().catch(error => {
+    this.connection = this.open(client).catch(error => {
       this.lastError = error instanceof Error ? error.message : String(error);
       this.scheduleReconnect();
       throw error;
@@ -181,8 +196,9 @@ export class IntercomSession {
     await this.previousShutdown;
   }
 
-  private async open(): Promise<IntercomClient> {
+  private async open(previous?: IntercomClient): Promise<IntercomClient> {
     await this.previousShutdown;
+    await previous?.disconnect();
     if (!this.isCurrent()) throw new Error("Intercom session ended");
     await spawnBrokerIfNeeded(this.config.brokerCommand, this.config.brokerArgs, this.brokerEnv);
     if (!this.isCurrent()) throw new Error("Intercom session ended");
@@ -202,10 +218,11 @@ export class IntercomSession {
       const pending = this.messaging.tracker.listPending().find(entry => entry.message.id === control.messageId);
       if (pending?.from.id === from.id) this.messaging.tracker.dismissPendingAsk(control.messageId);
     });
-    const presence = this.presence();
+    const cwd = this.ctx.sessionManager.getCwd();
+    const presence = { ...this.presence(), cwd };
+    this.registeredCwd = cwd;
     await client.connect({
       ...presence,
-      cwd: this.ctx.cwd,
       pid: process.pid,
       startedAt: this.startedAt,
       lastActivity: Date.now(),
