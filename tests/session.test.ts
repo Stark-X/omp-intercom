@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,8 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { IntercomSession } from "../src/adapter/session.ts";
 import { IntercomClient } from "../src/vendor/pi-intercom/broker/client.ts";
 import { getIntercomScopeId, loadConfig, setIntercomScopeId } from "../src/vendor/pi-intercom/config.ts";
+import { resolveTargetInCwd } from "../src/vendor/pi-intercom/project-agent.ts";
+import { PRESENCE_CWD_FEATURE } from "../src/vendor/pi-intercom/types.ts";
 
 async function connectPeers(t: TestContext, stableId?: string) {
   const directory = mkdtempSync(join(tmpdir(), "omp-intercom-"));
@@ -28,8 +30,9 @@ async function connectPeers(t: TestContext, stableId?: string) {
   } as ExtensionContext;
   const config = { ...loadConfig(join(directory, "config.json")), stableId };
   const pendingAskCancellations = new Map<string, string>();
+  let cwd = directory;
   function createSession(hostId: string, previousShutdown: Promise<void>, cancellations = pendingAskCancellations) {
-    const sessionContext = { ...context, sessionManager: { getSessionId: () => hostId } } as ExtensionContext;
+    const sessionContext = { ...context, sessionManager: { getSessionId: () => hostId, getCwd: () => cwd } } as ExtensionContext;
     return new IntercomSession(api, sessionContext, config, env, 60_000, previousShutdown, cancellations);
   }
   const session = createSession("omp", Promise.resolve());
@@ -53,7 +56,12 @@ async function connectPeers(t: TestContext, stableId?: string) {
     startedAt: Date.now(),
     lastActivity: Date.now(),
   }, "peer");
-  return { session, initial, peer, createSession };
+  function moveWorkspace() {
+    cwd = join(directory, "moved");
+    mkdirSync(cwd);
+    return { previousCwd: directory, cwd };
+  }
+  return { session, initial, peer, createSession, moveWorkspace };
 }
 
 async function dropConnection(client: IntercomClient, signal: AbortSignal) {
@@ -61,6 +69,11 @@ async function dropConnection(client: IntercomClient, signal: AbortSignal) {
   const socket = Reflect.get(client, "socket") as Socket;
   socket.destroy();
   await disconnected;
+}
+
+function simulateLegacyBroker(t: TestContext, client: IntercomClient) {
+  const supportsFeature = client.supportsFeature.bind(client);
+  t.mock.method(client, "supportsFeature", (feature: string) => feature !== PRESENCE_CWD_FEATURE && supportsFeature(feature));
 }
 
 test("an OMP session can reply to a pending ask after reconnecting", { timeout: 15_000 }, async t => {
@@ -85,17 +98,65 @@ test("an OMP session can reply to a pending ask after reconnecting", { timeout: 
   assert.deepEqual(session.status().pendingAsks, []);
 });
 
+for (const legacy of [false, true]) {
+  test(`workspace moves update listings and directory handover with ${legacy ? "an older" : "a cwd-aware"} broker`,
+    { timeout: 15_000 }, async t => {
+      const { initial, peer, session, moveWorkspace } = await connectPeers(t);
+      if (legacy) simulateLegacyBroker(t, initial);
+      const before = (await peer.listSessions()).find(entry => entry.id === session.id);
+      assert.ok(before);
+      const { cwd, previousCwd } = moveWorkspace();
+      assert.equal(before.cwd, previousCwd);
+
+      const changed = once(peer, legacy ? "session_joined" : "presence_update", { signal: t.signal });
+      session.refreshPresence();
+      const [updated] = await changed;
+      assert.equal(updated.cwd, cwd);
+
+      const client = await session.connect();
+      assert.equal(client.sessionId, before.id);
+      assert.equal(client === initial, !legacy);
+      const sessions = await peer.listSessions();
+      const current = sessions.find(entry => entry.id === before.id);
+      assert.equal(current?.cwd, cwd);
+      assert.equal(current?.startedAt, before.startedAt);
+      if (!legacy) assert.equal(current?.endpointEpoch, before.endpointEpoch);
+      const handover = { sessions, currentSessionId: peer.sessionId! };
+      const destination = resolveTargetInCwd({ ...handover, targetCwd: cwd });
+      assert.equal(destination.kind, "found");
+      assert.equal(destination.session.id, before.id);
+      assert.equal(resolveTargetInCwd({ ...handover, targetCwd: previousCwd }).kind, "missing");
+    });
+}
+
 async function startOutboundAsk(session: IntercomSession, initial: IntercomClient, peer: IntercomClient, signal: AbortSignal) {
   const target = (await initial.listSessions()).find(entry => entry.id === peer.sessionId);
   assert.ok(target);
   const received = once(peer, "message", { signal });
-  const outcome = session.messaging.ask(initial, target, "First question").catch((error: unknown) => error);
+  const outcome = session.messaging.ask(initial, target, "First question", signal).catch((error: unknown) => error);
   const [, outbound] = await received;
   assert.equal(outbound.expectsReply, true);
   // Wait for the broker's delivery response before closing the sender socket.
   await initial.listSessions();
   return { outcome, target };
 }
+
+test("a workspace move on an older broker releases a pending outbound ask", { timeout: 15_000 }, async t => {
+  const { initial, peer, session, moveWorkspace } = await connectPeers(t);
+  simulateLegacyBroker(t, initial);
+  const cancellation = new AbortController();
+  const { outcome } = await startOutboundAsk(session, initial, peer, AbortSignal.any([t.signal, cancellation.signal]));
+
+  moveWorkspace();
+  session.refreshPresence();
+  assert.notEqual(await session.connect(), initial);
+  cancellation.abort();
+  const error = await outcome;
+
+  const inbound = await peer.send(session.id, { text: "Question in reverse", expectsReply: true, noWake: true });
+  assert.equal(inbound.delivered, true, inbound.code ?? inbound.reason);
+  assert.match(String(error), /Client disconnected/);
+});
 
 test("a peer can ask after OMP reconnects and abandons its outbound ask", { timeout: 15_000 }, async t => {
   const { session, initial, peer } = await connectPeers(t);

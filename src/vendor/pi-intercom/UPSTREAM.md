@@ -7,6 +7,7 @@ The vendored files provide the shared broker, wire protocol, client, launcher, c
 - `broker/client.ts` accepts a runtime environment, checks cancellation before writing an outbound message, and lets interactive sends pin the selected endpoint.
 - `broker/spawn.ts` accepts the same environment and derives the lock, PID file, health probes, and child process settings from it. The default launcher reuses the host's Bun runtime in OMP and resolves `tsx` from the adapter package when hosted by Node.js.
 - `broker/broker.ts` starts its idle shutdown timer at startup so a session that closes before registering cannot leave an idle broker behind.
+- The broker and client support working-directory updates in presence messages through the additive `presence-cwd-v1` feature.
 - `config.ts` accepts an explicit configuration file path and can set the scope on the adapter's broker environment.
 - `cross-machine-discovery.ts` and `cross-machine-transport.ts` pass the SSH host as a positional argument. Delivery uses non-interactive SSH for all targets.
 - `project-agent.ts` accepts OMP launch arguments for Herdr desktop panes.
