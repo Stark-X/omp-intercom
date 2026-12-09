@@ -44,6 +44,8 @@ The optional Actions variable `INTERCOM_REVIEWER` selects the requested reviewer
 
 ## Releases
 
-When a PR merges into `master`, the **Release plugin changes** workflow checks its changed files. Changes to `src/` (excluding Markdown, reStructuredText, and license or notice files), `skills/`, `package.json`, or `package-lock.json` trigger a patch release. A PR limited to documentation, tests, or CI configuration skips the release. The workflow also checks the original path of renamed files.
+When a PR merges into `master`, a push triggers **Tests**. The release job runs only after the Node 20/24 unit tests and pinned Pi/OMP integration tests pass. It checks the PR associated with the tested merge commit. Changes to source or resources in `src/` (excluding documentation and license or notice files), `skills/`, `package.json`, or `package-lock.json` qualify for a patch release. The check includes old paths of renamed files. PR runs, direct pushes without an associated PR merge, and documentation-, test-, or CI-only PRs do not publish.
 
-For an eligible PR, the workflow increments the patch version in `package.json` and `package-lock.json`, pushes the version commit and matching `vX.Y.Z` tag, and publishes a GitHub Release. The release jobs run in sequence. Rerunning a job reuses its version commit and tag if they were already pushed. Branch and tag rules must allow the workflow to push those refs with `GITHUB_TOKEN`.
+The release job bumps both package version files, pushes the version commit and tag atomically, and creates a GitHub Release. The branch and tag rules must allow the job to push using `GITHUB_TOKEN`. A new version is cut only if the tested commit is still the tip of `master`. If it advanced, the job stops rather than publishing untested changes.
+
+To backfill, go to **Actions → Tests → Run workflow**, select `master`, and enter the already merged plugin PR number. The workflow retests that master revision and checks that it contains the PR. If the version commit and tag already exist, it reuses them instead of bumping the version again.
