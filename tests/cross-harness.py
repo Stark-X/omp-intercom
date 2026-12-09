@@ -21,6 +21,8 @@ import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+BUSY_PROMPT = "Hold the current Intercom fixture turn."
+BUSY_MESSAGE = "Intercom regression: steer while the turn is still active"
 
 
 def wait_for(check, description, timeout=20):
@@ -160,6 +162,9 @@ class ModelFixture:
     def __init__(self):
         self.actions = {name: queue.Queue() for name in ("omp-smoke", "pi-smoke")}
         self.requests = {name: 0 for name in self.actions}
+        self.busy_started = threading.Event()
+        self.busy_release = threading.Event()
+        self.busy_continuation = queue.Queue(maxsize=1)
         fixture = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -176,6 +181,17 @@ class ModelFixture:
                         arguments = fixture.actions[model].get_nowait()
                     except queue.Empty:
                         pass
+                if model == "omp-smoke" and BUSY_PROMPT in json.dumps(request["messages"]):
+                    if not fixture.busy_started.is_set():
+                        assert arguments == {"action": "status"}, arguments
+                        fixture.busy_started.set()
+                        # Keep the first request in flight until a real Pi peer sends to OMP.
+                        if not fixture.busy_release.wait(timeout=40):
+                            self.send_error(504, "Timed out holding the Intercom fixture turn")
+                            return
+                    elif fixture.busy_continuation.empty():
+                        fixture.busy_continuation.put_nowait(request["messages"])
+
                 if arguments is not None:
                     delta = {"role": "assistant", "tool_calls": [{
                         "index": 0, "id": f"call_{uuid.uuid4().hex}", "type": "function",
@@ -380,8 +396,34 @@ def run(pi_extension):
                     press(shortcut)
                     expect(label)
 
+            busy_peer = "omp-intercom-busy"
+            busy_env = dict(omp_env, OMP_SKIP_SETUP="1", OMP_INTERCOM_LOCALE="en",
+                            OMP_INTERCOM_NAME=busy_peer, OMP_INTERCOM_STABLE_ID=busy_peer)
+            with terminal(ui_args, omp_project, busy_env) as (press, expect):
+                try:
+                    expect("\x1b[?2004h")
+                    wait_for(lambda: busy_peer in roster(), "Interactive OMP did not join the shared broker")
+                    fixture.prepare("omp-smoke", action="status")
+                    press(BUSY_PROMPT + "\r")
+                    assert fixture.busy_started.wait(timeout=15), "Interactive OMP did not start a model request"
+                    fixture.call(pi, "pi-smoke", action="send", to=busy_peer, message=BUSY_MESSAGE, noWake=True)
+                    pi.result("Message sent to " + busy_peer)
+                    # The in-flight request is still blocked: a deferred notification cannot satisfy this.
+                    expect("Intercom: a peer message has arrived for the current run.")
+                    fixture.busy_release.set()
+                    try:
+                        messages = fixture.busy_continuation.get(timeout=15)
+                    except queue.Empty as error:
+                        raise AssertionError("No OMP model request continued the busy turn") from error
+                    assert BUSY_MESSAGE in json.dumps(messages), (
+                        "Intercom message did not reach the very next model request of the same turn"
+                    )
+                finally:
+                    fixture.busy_release.set()
+
             print("OMP and Pi passed shared broker, list/status, OMP-to-OMP delivery, bidirectional send and ask/reply, "
-                  "no-wake, idle wake, session switching, broker reconnect, and localized native keyboard shortcuts.")
+                  "no-wake, idle wake, session switching, broker reconnect, localized native keyboard shortcuts, "
+                  "and in-flight Intercom steering.")
 
 
 if __name__ == "__main__":
