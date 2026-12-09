@@ -23,16 +23,23 @@ async function connectPeers(t: TestContext, stableId?: string) {
     stdio: ["ignore", "pipe", "inherit"],
   });
   const peer = new IntercomClient(env);
-  const api = { getSessionName: () => "omp", sendMessage() {} } as ExtensionAPI;
+  const deliveries: Parameters<ExtensionAPI["sendMessage"]>[] = [];
+  const notices: string[] = [];
+  const api = {
+    getSessionName: () => "omp",
+    sendMessage: (...args: Parameters<ExtensionAPI["sendMessage"]>) => deliveries.push(args),
+  } as ExtensionAPI;
+  const state = { idle: true, interactive: true };
   const context = {
     cwd: directory,
-    isIdle: () => true,
+    isIdle: () => state.idle,
+    ui: { notify: (text: string) => notices.push(text) },
   } as ExtensionContext;
   const config = { ...loadConfig(join(directory, "config.json")), stableId };
   const pendingAskCancellations = new Map<string, string>();
   let cwd = directory;
   function createSession(hostId: string, previousShutdown: Promise<void>, cancellations = pendingAskCancellations) {
-    const sessionContext = { ...context, sessionManager: { getSessionId: () => hostId, getCwd: () => cwd } } as ExtensionContext;
+    const sessionContext = { ...context, get hasUI() { return state.interactive; }, sessionManager: { getSessionId: () => hostId, getCwd: () => cwd } } as ExtensionContext;
     return new IntercomSession(api, sessionContext, config, env, 60_000, previousShutdown, cancellations);
   }
   const session = createSession("omp", Promise.resolve());
@@ -61,8 +68,32 @@ async function connectPeers(t: TestContext, stableId?: string) {
     mkdirSync(cwd);
     return { previousCwd: directory, cwd };
   }
-  return { session, initial, peer, createSession, moveWorkspace };
+  return { session, initial, peer, createSession, moveWorkspace, state, deliveries, notices };
 }
+
+test("a broker message to an active interactive agent is delivered as one visible steer", { timeout: 15_000 }, async t => {
+  const { session, peer, state, deliveries, notices } = await connectPeers(t);
+  state.idle = false;
+  session.setAgentRunning(true);
+  assert.equal((await peer.send(session.id, { text: "in flight" })).delivered, true);
+  assert.equal(deliveries.length, 1);
+  assert.deepEqual(deliveries[0][1], { deliverAs: "steer" });
+  assert.equal(notices.length, 1);
+});
+
+test("a matching reply completes the ask without a duplicate steer or notification", { timeout: 15_000 }, async t => {
+  const { session, initial, peer, state, deliveries, notices } = await connectPeers(t);
+  state.idle = false;
+  session.setAgentRunning(true);
+  const target = (await initial.listSessions()).find(entry => entry.id === peer.sessionId)!;
+  const arrived = once(peer, "message", { signal: t.signal });
+  const outcome = session.messaging.ask(initial, target, "question", t.signal);
+  const [, request] = await arrived;
+  assert.equal((await peer.send(session.id, { text: "answer", replyTo: request.id })).delivered, true);
+  assert.equal((await outcome).message.content.text, "answer");
+  assert.deepEqual(deliveries, []);
+  assert.deepEqual(notices, []);
+});
 
 async function dropConnection(client: IntercomClient, signal: AbortSignal) {
   const disconnected = once(client, "disconnected", { signal });

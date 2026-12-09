@@ -1,10 +1,11 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { english, type Translate } from "../i18n/index.ts";
+import { createTranslator, english, type Translate } from "../i18n/index.ts";
 import { IntercomClient } from "../vendor/pi-intercom/broker/client.ts";
 import { spawnBrokerIfNeeded } from "../vendor/pi-intercom/broker/spawn.ts";
 import { getIntercomScopeId, setIntercomScopeId, type IntercomConfig } from "../vendor/pi-intercom/config.ts";
 import { PRESENCE_CWD_FEATURE, type Message, type SessionInfo } from "../vendor/pi-intercom/types.ts";
-import { Messaging, messageBody, sessionLabel } from "./messaging.ts";
+import { deliverInbound } from "./inbound.ts";
+import { Messaging, sessionLabel } from "./messaging.ts";
 
 export class IntercomSession {
   readonly hostId: string;
@@ -23,6 +24,8 @@ export class IntercomSession {
   private registeredCwd?: string;
   private alias?: string;
   private stopped = false;
+  private agentRunning = false;
+  private readonly t = createTranslator();
 
   constructor(
     private readonly pi: ExtensionAPI,
@@ -83,6 +86,11 @@ export class IntercomSession {
     await this.pi.setSessionName(alias);
     this.signal.throwIfAborted();
     this.alias = alias;
+    this.refreshPresence();
+  }
+
+  setAgentRunning(running: boolean): void {
+    this.agentRunning = running;
     this.refreshPresence();
   }
 
@@ -274,24 +282,7 @@ export class IntercomSession {
       return;
     }
 
-    const sender = message.crossMachine
-      ? `${message.crossMachine.origin.name}@${message.crossMachine.origin.machine} (unverified relay)`
-      : sessionLabel(from);
-    const kind = message.expectsReply ? "ask" : message.replyTo || message.lateReplyTo ? "reply" : "message";
-    const replyHint = this.config.replyHint && message.expectsReply
-      ? `\nTo answer, call intercom with action "reply" and replyTo ${JSON.stringify(message.id)}.`
-      : "";
-    const wake = !message.noWake && (this.config.inboundTrigger === "always"
-      || (this.config.inboundTrigger === "replies" && Boolean(message.replyTo || message.lateReplyTo)));
-
-    this.pi.sendMessage({
-      customType: "intercom_message",
-      content: `Intercom ${kind} from ${JSON.stringify(sender)} (${from.id}, ${from.cwd}).${replyHint}\n\n${messageBody(message)}`,
-      display: true,
-      details: { from, message },
-    }, wake || !this.ctx.isIdle()
-      ? { deliverAs: "nextTurn", triggerTurn: wake }
-      : { triggerTurn: false });
+    deliverInbound(this.pi, this.ctx, this.config, this.agentRunning, this.t, from, message);
     receipt("receiver_received");
   }
 }

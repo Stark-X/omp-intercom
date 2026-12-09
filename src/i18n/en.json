@@ -32,6 +32,7 @@
   "handoverUnsupported": "This OMP session cannot generate a handover summary.",
   "handoverUsage": "Use /handover [target or project path] [next task].",
   "idle": "idle",
+  "inboundSteering": "Intercom: a peer message has arrived for the current run.",
   "intercomTitle": "Intercom · {name} · pool {pool}",
   "joinedPool": "Joined Intercom pool: {pool}",
   "messageTo": "Message to {peer}",

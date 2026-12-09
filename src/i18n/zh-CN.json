@@ -32,6 +32,7 @@
   "handoverUnsupported": "当前 OMP 会话无法生成交接摘要。",
   "handoverUsage": "请用 /handover [目标或项目路径] [下一步任务]。",
   "idle": "空闲",
+  "inboundSteering": "Intercom：已收到发给当前运行中 Agent 的消息。",
   "intercomTitle": "Intercom · {name} · 会话池 {pool}",
   "joinedPool": "已加入 Intercom 会话池：{pool}",
   "messageTo": "发给 {peer} 的消息",

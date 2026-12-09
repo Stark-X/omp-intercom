@@ -58,7 +58,7 @@ Ask OMP to find another session or coordinate with it using the `intercom` tool 
 | `reply` | `message`, optional `replyTo` and `to` | Reply to an incoming ask. Use its `replyTo` ID if several asks are pending. |
 | `status` | | Show the current session ID, connection state, pool, and pending asks. |
 
-Use a peer's name or a unique session ID prefix. Use the full session ID when names collide. Inbound messages wake idle OMP sessions by default. During an active turn they queue for a later turn. `noWake: true` makes a message available without starting a turn on its own when the recipient supports it. Pi recipients need pi-intercom 0.19.0 or later for `noWake`.
+Use a peer's name or a unique session ID prefix. Use the full session ID when names collide. Inbound messages wake idle OMP sessions by default. During an active interactive run, the default `busyDelivery: "steer"` sends the peer message to OMP's steering queue and shows an arrival notice. The agent can act on it at the next steering opportunity, not necessarily in the middle of a tool call. It remains a peer message, not an editable human prompt. Set `busyDelivery: "human-first"` to defer until after the run. Non-interactive sessions retain deferred delivery. `noWake: true` makes a message available without starting a turn on its own when the recipient supports it. Pi recipients need pi-intercom 0.19.0 or later for `noWake`.
 
 ## Configuration
 
