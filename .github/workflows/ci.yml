@@ -3,6 +3,12 @@ name: Tests
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      release_pr:
+        description: Merged plugin PR number to backfill
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -26,7 +32,39 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - name: Test release flow against an isolated Git remote
+        if: matrix.node == 24
+        run: python3 -m unittest discover -s tests -p 'release_workflow_test.py' -v
 
   integration:
     name: Integration tests (pinned hosts)
     uses: ./.github/workflows/integration.yml
+
+  release:
+    name: Publish plugin changes
+    needs: [unit, integration]
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    concurrency:
+      group: intercom-release-master
+      queue: max
+    permissions:
+      contents: write
+      pull-requests: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Publish tested plugin changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_SHA: ${{ github.sha }}
+          RELEASE_PR: ${{ inputs.release_pr }}
+        run: bash .github/scripts/release.sh

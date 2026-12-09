@@ -44,6 +44,8 @@ python3 tests/cross-harness.py /path/to/pi-intercom/index.ts
 
 ## 发布
 
-PR 合并到 `master` 后，**Release plugin changes** 工作流会检查改动文件。修改 `src/` 中的源码或资源（Markdown、reStructuredText、许可证和声明文件除外）、`skills/`、`package.json` 或 `package-lock.json` 会触发补丁发布。只修改文档、测试或 CI 配置的 PR 会跳过发布。对于重命名的文件，工作流也会检查原路径。
+PR 合并到 `master` 后，由 push 事件触发 **Tests**。Node 20/24 单测和固定版本的 Pi/OMP 集成测试全部通过后，发布任务才检查该提交对应的已合并 PR。修改 `src/` 中的源码或资源（文档、许可证或声明文件除外）、`skills/`、`package.json` 或 `package-lock.json` 才符合补丁发布条件；重命名时也检查原路径。PR 构建、未关联已合并 PR 的直接推送，以及只修改文档、测试或 CI 的 PR 不发版。
 
-满足发布条件时，工作流会递增 `package.json` 和 `package-lock.json` 中的补丁版本号，推送版本提交与对应的 `vX.Y.Z` tag，并创建 GitHub Release。发布任务依次执行。如果版本提交和 tag 已推送，重跑任务时会沿用它们。分支和 tag 规则需要允许工作流使用 `GITHUB_TOKEN` 推送这两个引用。
+发布任务同时递增两个包版本文件中的版本号，原子推送版本提交和 tag，最后创建 GitHub Release。分支和 tag 规则需允许任务使用 `GITHUB_TOKEN` 推送。只有已通过测试的提交仍是 `master` 的最新提交时才会生成新版本；主干已前进则停止，不发布未经测试的代码。
+
+要补发，在 **Actions → Tests → Run workflow** 选择 `master`，填入已合并的插件 PR 编号。工作流会重新测试选中的主干提交，并验证它包含该 PR。如果版本提交和匹配的 tag 已存在，就沿用它们，不重复递增版本。
