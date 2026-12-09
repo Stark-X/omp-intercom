@@ -43,6 +43,6 @@ export default function intercom(pi: ExtensionAPI) {
   pi.on("session_branch", (_event, ctx) => startSession(ctx));
   pi.on("session_clear", (_event, ctx) => startSession(ctx));
   pi.on("session_shutdown", stopSession);
-  pi.on("agent_start", () => session?.refreshPresence());
-  pi.on("agent_end", () => session?.refreshPresence());
+  pi.on("agent_start", () => session?.setAgentRunning(true));
+  pi.on("agent_end", () => session?.setAgentRunning(false));
 }
