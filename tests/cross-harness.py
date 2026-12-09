@@ -164,7 +164,8 @@ class ModelFixture:
         self.requests = {name: 0 for name in self.actions}
         self.busy_started = threading.Event()
         self.busy_release = threading.Event()
-        self.busy_continuation = queue.Queue(maxsize=1)
+        self.busy_continuation = queue.Queue()
+        self.busy_trace = None
         fixture = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -189,8 +190,13 @@ class ModelFixture:
                         if not fixture.busy_release.wait(timeout=40):
                             self.send_error(504, "Timed out holding the Intercom fixture turn")
                             return
-                    elif fixture.busy_continuation.empty():
-                        fixture.busy_continuation.put_nowait(request["messages"])
+                    else:
+                        events = fixture.busy_trace.read_text().splitlines() if fixture.busy_trace.exists() else []
+                        fixture.busy_continuation.put_nowait((
+                            BUSY_MESSAGE in json.dumps(request["messages"]),
+                            events,
+                            [message["role"] for message in request["messages"]],
+                        ))
 
                 if arguments is not None:
                     delta = {"role": "assistant", "tool_calls": [{
@@ -399,7 +405,17 @@ def run(pi_extension):
             busy_peer = "omp-intercom-busy"
             busy_env = dict(omp_env, OMP_SKIP_SETUP="1", OMP_INTERCOM_LOCALE="en",
                             OMP_INTERCOM_NAME=busy_peer, OMP_INTERCOM_STABLE_ID=busy_peer)
-            with terminal(ui_args, omp_project, busy_env) as (press, expect):
+            fixture.busy_trace = root / "busy-agent-events"
+            trace_extension = root / "busy-trace.ts"
+            trace_path = json.dumps(str(fixture.busy_trace))
+            trace_extension.write_text(f"""
+import {{ appendFileSync }} from "node:fs";
+export default function (pi) {{
+  pi.on("agent_start", () => appendFileSync({trace_path}, "start\\n"));
+  pi.on("agent_end", () => appendFileSync({trace_path}, "end\\n"));
+}}
+""")
+            with terminal([*ui_args, "-e", str(trace_extension)], omp_project, busy_env) as (press, expect):
                 try:
                     expect("\x1b[?2004h")
                     wait_for(lambda: busy_peer in roster(), "Interactive OMP did not join the shared broker")
@@ -411,12 +427,24 @@ def run(pi_extension):
                     # The in-flight request is still blocked: a deferred notification cannot satisfy this.
                     expect("Intercom: a peer message has arrived for the current run.")
                     fixture.busy_release.set()
-                    try:
-                        messages = fixture.busy_continuation.get(timeout=15)
-                    except queue.Empty as error:
-                        raise AssertionError("No OMP model request continued the busy turn") from error
-                    assert BUSY_MESSAGE in json.dumps(messages), (
-                        "Intercom message did not reach the very next model request of the same turn"
+                    seen = []
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline:
+                        try:
+                            has_message, events, roles = fixture.busy_continuation.get(timeout=0.25)
+                        except queue.Empty:
+                            events = fixture.busy_trace.read_text().splitlines()
+                            if "end" in events:
+                                break
+                            continue
+                        seen.append((has_message, events, roles))
+                        if has_message and events == ["start"]:
+                            break
+                        if "end" in events:
+                            break
+                    assert any(has_message and events == ["start"] for has_message, events, _ in seen), (
+                        "Intercom message did not reach the model before the original agent_end; "
+                        f"continuations={seen!r}; lifecycle={fixture.busy_trace.read_text()!r}"
                     )
                 finally:
                     fixture.busy_release.set()
